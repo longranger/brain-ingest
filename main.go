@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 type Payload struct {
@@ -18,7 +19,8 @@ type Payload struct {
 }
 
 func getCmd(args ...string) string {
-	out, err := exec.Command("git", args...).Output()
+	cmd := exec.Command("git", args...)
+	out, err := cmd.Output()
 	if err != nil {
 		return ""
 	}
@@ -26,40 +28,54 @@ func getCmd(args ...string) string {
 }
 
 func main() {
-	// 1. Immutable Repo ID (The Root SHA)
+	// 1. Identify Repo and State
 	repoID := getCmd("rev-list", "--max-parents=0", "HEAD")
-	if repoID == "" {
-		fmt.Println("Not a git repo or no commits found.")
-		return
-	}
+	if repoID == "" { return } // Not a git repo
 
-	// 2. Identity (Pulled from Env set by your Devenv/Flake)
+	currentHead := getCmd("rev-parse", "HEAD")
+	lastSync := getCmd("config", "brain.last-sync")
 	tenantID := os.Getenv("GIT_AUTHOR_EMAIL")
 
-	// 3. The Content (Message + Diff Summary)
-	commitMsg := getCmd("log", "-1", "--pretty=%B")
-	diffSummary := getCmd("diff", "--stat", "HEAD~1", "HEAD")
+	// 2. Determine what to ship
+	var logArgs []string
+	if lastSync == "" {
+		// New Repo: Ship everything in history
+		logArgs = []string{"log", "-p", "--no-color"}
+	} else if lastSync == currentHead {
+		return // Already up to date
+	} else {
+		// Existing: Ship the delta
+		logArgs = []string{"log", "-p", "--no-color", fmt.Sprintf("%s..%s", lastSync, currentHead)}
+	}
 
-	fullContent := fmt.Sprintf("COMMIT MESSAGE:\n%s\n\nCHANGES:\n%s", commitMsg, diffSummary)
+	content := getCmd(logArgs...)
+	if content == "" { return }
 
-	// 4. Repo Name (for human reference)
+	// 3. Safety Check: Don't choke the server with massive binaries/logs
+	if len(content) > 5*1024*1024 { // 5MB Cap
+		content = content[:5*1024*1024] + "\n\n[TRUNCATED: Commit too large]"
+	}
+
 	repoPath := getCmd("rev-parse", "--show-toplevel")
-	pathParts := strings.Split(repoPath, "/")
-	repoName := pathParts[len(pathParts)-1]
+	parts := strings.Split(repoPath, "/")
+	repoName := parts[len(parts)-1]
 
 	payload := Payload{
 		RepoID:   repoID,
 		TenantID: tenantID,
-		Content:  fullContent,
+		Content:  content,
 		RepoName: repoName,
 	}
 
-	// 5. Send to the Framework (Replace with your Tailscale IP)
-	target := "http://100.x.y.z:44321/ingest"
+	// 4. Ship it (Async-style timeout)
+	client := &http.Client{Timeout: 10 * time.Second}
 	body, _ := json.Marshal(payload)
 
-	_, err := http.Post(target, "application/json", bytes.NewBuffer(body))
-	if err != nil {
-		fmt.Printf("Failed to ship to brain: %v\n", err)
+	// Target octopus via Tailscale
+	resp, err := client.Post("http://octopus:44321/ingest", "application/json", bytes.NewBuffer(body))
+
+	if err == nil && resp.StatusCode == 200 {
+		// Only update state if the server actually got it
+		exec.Command("git", "config", "brain.last-sync", currentHead).Run()
 	}
 }
